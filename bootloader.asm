@@ -4,7 +4,7 @@
 [bits 16] ; Tell NASM(Assembler) to generate code designed for 16-bit proccessing for now on
 [org 0x7c00] ; The BIOS loads 512 bytes from disk and drops it in address 0x7c00 in RAM. So telling the assembler the origin
 
-[boot_start]: 
+boot_start: 
         ; NOTE: Things like keyboard presses are sent to the cpu for processing which is sent as a interrupt
     cli ; Clears interrupt flag this ensures that the cpu doesn't get interrupted and pauses maskable interupts(interrupts that can be avoided) where as inmaskable intterupts can't be avoided)
     xor ax, ax ; Sets ax to 0
