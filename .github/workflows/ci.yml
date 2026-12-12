@@ -1,0 +1,298 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 6 * * 1"   # weekly: full run of every module + link rot check
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  # The only assembler-specific settings. Change these to match your toolchain.
+  NASM_FORMAT: bin
+  NASM_FLAGS: ""          # e.g. "-I src/include/"
+
+jobs:
+  # Works out which src/ modules a change touches. A module = one subdirectory of src/.
+  # .asm files directly inside src/ are grouped as module "_root".
+  discover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      has_modules: ${{ steps.plan.outputs.has_modules }}
+      md_changed: ${{ steps.plan.outputs.md_changed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+
+          base=""
+          if [ "$EVENT" = pull_request ]; then base="$PR_BASE"
+          elif [ "$EVENT" = push ]; then base="$PUSH_BEFORE"; fi
+          if [ -n "$base" ] && ! git cat-file -e "$base^{commit}" 2>/dev/null; then base=""; fi
+
+          all=$(find src -mindepth 1 -maxdepth 1 -type d -printf '%f\n' 2>/dev/null | sort || true)
+          if [ -n "$(find src -maxdepth 1 -name '*.asm' 2>/dev/null)" ]; then
+            all=$(printf '%s\n_root\n' "$all")
+          fi
+
+          md_changed=true
+          if [ -z "$base" ]; then
+            mods="$all"
+          else
+            changed=$(git diff --name-only "$base" HEAD)
+            mods=""; run_all=false; md_changed=false
+            while IFS= read -r f; do
+              [ -z "$f" ] && continue
+              case "$f" in
+                *.md)    md_changed=true ;;
+                src/*/*) mods+="$(echo "$f" | cut -d/ -f2)"$'\n' ;;
+                src/*)   mods+="_root"$'\n' ;;
+                *)       run_all=true ;;   # build files, workflow, shared code: recheck all
+              esac
+            done <<< "$changed"
+
+            if [ "$run_all" = true ]; then
+              mods="$all"
+            else
+              mods=$(printf '%s' "$mods" | sort -u | grep -Fx -f <(printf '%s\n' "$all") || true)
+            fi
+          fi
+
+          matrix=$(printf '%s\n' "$mods" | jq -Rsc '{module: (split("\n") | map(select(length>0)))}')
+          count=$(echo "$matrix" | jq '.module | length')
+          {
+            echo "matrix=$matrix"
+            echo "has_modules=$([ "$count" -gt 0 ] && echo true || echo false)"
+            echo "md_changed=$md_changed"
+          } >> "$GITHUB_OUTPUT"
+          echo "Modules to check ($count): $matrix" >> "$GITHUB_STEP_SUMMARY"
+
+  # One job per changed module, run in parallel.
+  check:
+    name: module / ${{ matrix.module }}
+    needs: discover
+    if: needs.discover.outputs.has_modules == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.discover.outputs.matrix) }}
+    env:
+      MODULE: ${{ matrix.module }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install NASM
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq nasm
+
+      - name: Syntax and style check
+        run: |
+          set -uo pipefail
+
+          if [ "$MODULE" = _root ]; then
+            files=$(find src -maxdepth 1 -name '*.asm' | sort)
+          else
+            files=$(find "src/$MODULE" -name '*.asm' | sort)
+          fi
+
+          # 1. Assemble each file, keep per-file results
+          n=0; bad=0; : > nasm.log; : > rows.md
+          while IFS= read -r f; do
+            [ -z "$f" ] && continue
+            n=$((n+1))
+            out=$(nasm -f "$NASM_FORMAT" -w+all -Werror $NASM_FLAGS "$f" -o /dev/null 2>&1); rc=$?
+            [ -n "$out" ] && printf '%s\n' "$out" >> nasm.log
+            problems=$(printf '%s\n' "$out" | grep -cE ': (error|fatal|warning):' || true)
+            first=$(printf '%s\n' "$out" | grep -m1 -E ': (error|fatal|warning):' | cut -c1-160 | sed 's/|/\\|/g' || true)
+            if [ "$rc" -ne 0 ]; then bad=$((bad+1)); icon="❌"; else icon="✅"; fi
+            echo "| $icon \`$f\` | $problems | ${first:-} |" >> rows.md
+          done <<< "$files"
+
+          # 2. Inline annotations on the PR diff (GitHub shows at most 10 per step)
+          echo "::add-matcher::.github/nasm-matcher.json"
+          cat nasm.log
+          echo "::remove-matcher owner=nasm::"
+
+          # 3. Style issues: warnings only, they do not fail the build
+          printf '%s\n' "$files" | xargs -r -d '\n' grep -nHP '\t| +$' 2>/dev/null \
+            | while IFS=: read -r f l _; do
+                echo "::warning file=$f,line=$l::tab or trailing whitespace"
+              done || true
+
+          # 4. Failure report: step summary + PR comment body
+          if [ "$bad" -eq 0 ]; then status="✅ passing"; else status="❌ failing"; fi
+          {
+            echo "### Module \`$MODULE\`: $status"
+            echo
+            echo "$bad of $n files failed."
+            echo
+            echo "| File | Problems | First problem |"
+            echo "|---|---|---|"
+            cat rows.md
+
+            if [ "$bad" -ne 0 ]; then
+              echo
+              echo "**Failing lines**"
+              echo
+              grep -E ': (error|fatal):' nasm.log | head -10 | while IFS= read -r raw; do
+                f=${raw%%:*}; rest=${raw#*:}; l=${rest%%:*}
+                echo "- \`${raw:0:200}\`"
+                if [[ "$l" =~ ^[0-9]+$ && -f "$f" ]]; then
+                  echo '  ```asm'
+                  sed -n "$((l>1?l-1:1)),$((l+1))p" "$f" | sed 's/^/  /'
+                  echo '  ```'
+                fi
+              done
+              echo
+              echo "**Reproduce locally**"
+              echo
+              echo '```'
+              echo "nasm -f $NASM_FORMAT -w+all -Werror $NASM_FLAGS <file> -o /dev/null"
+              echo '```'
+              echo
+              echo "<details><summary>Full assembler output</summary>"
+              echo
+              echo '```'
+              head -n 200 nasm.log
+              echo '```'
+              echo "</details>"
+              echo
+              echo "[Open this run](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID})"
+            fi
+          } > comment.md
+          cat comment.md >> "$GITHUB_STEP_SUMMARY"
+
+          [ "$bad" -eq 0 ]
+
+      - name: Keep full log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nasm-log-${{ matrix.module }}
+          path: nasm.log
+
+      # Comment appears only while the module is failing, and removes itself once fixed.
+      # Skipped for fork PRs (read-only token); annotations and summary still work there.
+      - name: Module comment (failing)
+        if: >-
+          failure() && github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository
+        uses: marocchino/sticky-pull-request-comment@v2
+        with:
+          header: ci-module-${{ matrix.module }}
+          path: comment.md
+
+      - name: Remove comment (passing)
+        if: >-
+          success() && github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository
+        uses: marocchino/sticky-pull-request-comment@v2
+        with:
+          header: ci-module-${{ matrix.module }}
+          delete: true
+
+  links:
+    needs: discover
+    if: needs.discover.outputs.md_changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: .lycheecache
+          key: lychee-${{ github.sha }}
+          restore-keys: lychee-
+
+      - run: mkdir -p lychee
+
+      - name: Check links
+        id: lychee
+        uses: lycheeverse/lychee-action@v2
+        with:
+          args: --no-progress --cache --max-cache-age 1d --exclude-mail "**/*.md"
+          format: markdown
+          output: lychee/out.md
+          fail: false
+
+      - name: Link report in summary
+        if: always()
+        run: |
+          { echo "### Link check"; cat lychee/out.md 2>/dev/null || echo "No report produced."; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Link comment (failing)
+        if: >-
+          steps.lychee.outputs.exit_code != '0' && hashFiles('lychee/out.md') != '' &&
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository
+        uses: marocchino/sticky-pull-request-comment@v2
+        with:
+          header: ci-links
+          path: lychee/out.md
+
+      - name: Remove link comment (passing)
+        if: >-
+          steps.lychee.outputs.exit_code == '0' &&
+          github.event_name == 'pull_request' &&
+          github.event.pull_request.head.repo.full_name == github.repository
+        uses: marocchino/sticky-pull-request-comment@v2
+        with:
+          header: ci-links
+          delete: true
+
+      - name: Fail on broken links
+        run: exit ${{ steps.lychee.outputs.exit_code || 1 }}
+
+  # Single stable check name. Matrix job names change, so make THIS the required check
+  # in branch protection. Skipped jobs count as success.
+  gate:
+    name: CI result
+    if: always()
+    needs: [discover, check, links]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Report failed jobs
+        if: contains(needs.*.result, 'failure')
+        run: |
+          {
+            echo "## ❌ CI failed"
+            echo
+            gh api "repos/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}/jobs" \
+              --paginate \
+              --jq '.jobs[] | select(.conclusion=="failure") | "- [\(.name)](\(.html_url)): failed at **\(([.steps[] | select(.conclusion=="failure")][0].name) // "setup")**"'
+            echo
+            echo "Open a failed job above, or scroll to its summary for the file, line and reproduce command."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Pass only if nothing failed or was cancelled
+        run: |
+          [ "${{ contains(needs.*.result, 'failure') }}" = "false" ] &&
+          [ "${{ contains(needs.*.result, 'cancelled') }}" = "false" ]
