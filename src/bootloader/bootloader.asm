@@ -38,7 +38,7 @@ boot_start:
     ; file_kernel_bin:        db 'KERNEL  BIN'
     ; kernel_cluster:         dw 0
 
-
+	mov eax, 
 times 510-($-$$) db 0
 dw 0xAA55
 
