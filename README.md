@@ -23,6 +23,9 @@
 [<img src="https://avatars.githubusercontent.com/u/248002748?s=56&amp;v=4" width="28" height="28" align="middle" alt="">&nbsp;**@edikoz123-blip**][edikoz123-blip]
 &ensp;·&ensp;
 [<img src="https://avatars.githubusercontent.com/u/218192801?s=56&amp;v=4" width="28" height="28" align="middle" alt="">&nbsp;**@noirAnayCO**][noirAnayCO]
+&ensp;·&ensp;
+[<img src="https://avatars.githubusercontent.com/u/298004667?s=400&u=b6aba5b89ae0891b562a40d4c492a823f8c01b92&v=4" width="28" height="28" align="middle" alt="">&nbsp;**@Navthej-M**][Navthej-M]
 
 [edikoz123-blip]: https://github.com/edikoz123-blip
 [noirAnayCO]: https://github.com/noirAnayCO
+[Navthej-M]: https://github.com/Navthej-M
